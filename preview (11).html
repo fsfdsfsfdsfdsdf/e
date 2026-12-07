@@ -1,0 +1,1041 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Railway Live Map</title>
+
+<link rel="stylesheet"
+ href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: #10151e;
+    color: #edf2fa;
+    font-family: Arial, sans-serif;
+    overflow: hidden;
+}
+
+header {
+    height: 60px;
+    background: #192331;
+    display: flex;
+    align-items: center;
+    padding: 0 18px;
+    gap: 18px;
+    border-bottom: 1px solid #354252;
+}
+
+header h2 {
+    margin: 0;
+    font-size: 19px;
+}
+
+#connection {
+    color: #ffbf69;
+    font-size: 12px;
+    margin-left: auto;
+}
+
+#layout {
+    display: flex;
+    height: calc(100vh - 60px);
+}
+
+#map {
+    flex: 1;
+    background: #dce3e8;
+    min-width: 0;
+}
+
+#panel {
+    width: 370px;
+    max-width: 42vw;
+    background: #192331;
+    overflow-y: auto;
+    padding: 17px;
+    border-left: 1px solid #354252;
+}
+
+h3 { margin-top: 5px; }
+
+input, button, select {
+    background: #283648;
+    border: 1px solid #46576b;
+    color: white;
+    border-radius: 5px;
+    padding: 10px;
+}
+
+input {
+    width: 100%;
+    margin-bottom: 9px;
+}
+
+button {
+    cursor: pointer;
+}
+
+button:hover {
+    background: #40536b;
+}
+
+.primary {
+    background: #2877c7;
+    border: none;
+}
+
+.card {
+    background: #253345;
+    border: 1px solid #3b4c61;
+    padding: 12px;
+    border-radius: 7px;
+    margin: 10px 0;
+    cursor: pointer;
+}
+
+.card:hover {
+    background: #31465e;
+}
+
+.card.selected {
+    border-color: #53aaff;
+}
+
+.small {
+    font-size: 12px;
+    color: #aebdce;
+}
+
+.status {
+    font-size: 12px;
+    margin-top: 5px;
+}
+
+.good { color: #6ee7a0; }
+.warning { color: #ffc76b; }
+.bad { color: #ff7777; }
+
+.stop {
+    border-left: 3px solid #4d9be7;
+    padding: 8px 12px;
+    margin-left: 7px;
+    cursor: pointer;
+    background: #223044;
+}
+
+.stop:hover { background: #344a63; }
+
+.stop.active {
+    border-color: #ffbd50;
+    background: #443c2c;
+}
+
+.stop:last-child {
+    border-left-color: transparent;
+}
+
+#searchResults {
+    max-height: 180px;
+    overflow-y: auto;
+}
+
+.leaflet-popup-content-wrapper {
+    background: #192331;
+    color: white;
+}
+
+.leaflet-popup-tip {
+    background: #192331;
+}
+
+.leaflet-popup-content {
+    margin: 12px;
+}
+</style>
+</head>
+
+<body>
+
+<header>
+    <h2>🚆 Railway Live Map</h2>
+    <span class="small">Powered by RailFeed</span>
+    <span id="connection">● Not connected</span>
+</header>
+
+<div id="layout">
+
+    <div id="map"></div>
+
+    <aside id="panel">
+
+        <h3>Settings</h3>
+
+        <input id="apiKey" type="password"
+            placeholder="RailFeed API key">
+
+        <button class="primary" onclick="connect()">
+            Connect to RailFeed
+        </button>
+
+        <hr>
+
+        <h3>Find a station</h3>
+
+        <input id="search" placeholder="Search station name or CRS..."
+            oninput="searchStations()">
+
+        <div id="searchResults"></div>
+
+        <hr>
+
+        <div id="information">
+            <h3>Welcome!</h3>
+            <p class="small">
+                Click a station on the map to see its live departures.
+                Click a departure to track its journey.
+            </p>
+        </div>
+
+    </aside>
+
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script>
+
+// ========================================
+// CONFIGURATION
+// ========================================
+
+const API = "https://railfeed.co.uk/api/";
+
+let apiKey = "";
+let stations = {};
+let markers = {};
+let selectedStation = null;
+let selectedTrain = null;
+let routeLayers = [];
+let trainMarker = null;
+let refreshTimer = null;
+let searchTimer = null;
+
+const map = L.map("map").setView([50.726, -3.53], 10);
+
+L.tileLayer(
+    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19
+    }
+).addTo(map);
+
+// ========================================
+// API
+// ========================================
+
+async function api(endpoint) {
+
+    const response = await fetch(API + endpoint, {
+        headers: {
+            "X-Api-Key": apiKey,
+            "Accept": "application/json"
+        }
+    });
+
+    if (!response.ok) {
+        let message = "HTTP " + response.status;
+
+        try {
+            const error = await response.json();
+            message = error.error || message;
+        } catch {}
+
+        throw new Error(message);
+    }
+
+    return response.json();
+}
+
+function setConnection(message, good = false) {
+    const element = document.getElementById("connection");
+    element.textContent = "● " + message;
+    element.style.color = good ? "#6ee7a0" : "#ffbf69";
+}
+
+// ========================================
+// CONNECTION
+// ========================================
+
+async function connect() {
+
+    const key = document.getElementById("apiKey").value.trim();
+
+    if (!key) {
+        alert("Enter your RailFeed API key first!");
+        return;
+    }
+
+    apiKey = key;
+
+    try {
+        await api("health");
+
+        setConnection("Connected", true);
+
+        // Load stations within the current map area.
+        await loadStations();
+
+        if (refreshTimer) clearInterval(refreshTimer);
+
+        refreshTimer = setInterval(() => {
+            if (selectedStation) {
+                loadDepartures(selectedStation);
+            }
+        }, 30000);
+
+    } catch (error) {
+        setConnection("Connection failed");
+        alert("RailFeed error: " + error.message);
+    }
+}
+
+// ========================================
+// STATION MAP
+// ========================================
+
+async function loadStations() {
+
+    if (!apiKey) return;
+
+    const bounds = map.getBounds();
+
+    const bbox = [
+        bounds.getWest(),
+        bounds.getSouth(),
+        bounds.getEast(),
+        bounds.getNorth()
+    ].join(",");
+
+    try {
+
+        const data = await api(
+            "tiploc?bbox=" + encodeURIComponent(bbox)
+        );
+
+        (data.results || []).forEach(addStation);
+
+    } catch (error) {
+        console.error("Station loading failed:", error);
+    }
+}
+
+function addStation(station) {
+
+    if (station.latitude == null || station.longitude == null) return;
+
+    const id = station.tiploc;
+
+    stations[id] = station;
+
+    if (markers[id]) return;
+
+    const marker = L.circleMarker(
+        [station.latitude, station.longitude],
+        {
+            radius: station.crs ? 5 : 3,
+            color: station.crs ? "#1675c5" : "#777",
+            fillColor: station.crs ? "#55b8ff" : "#999",
+            fillOpacity: 0.95,
+            weight: 1
+        }
+    ).addTo(map);
+
+    marker.bindTooltip(
+        station.name + (station.crs ? " (" + station.crs + ")" : "")
+    );
+
+    marker.on("click", () => {
+        if (station.crs) {
+            loadDepartures(station);
+        } else {
+            showLocation(station);
+        }
+    });
+
+    markers[id] = marker;
+}
+
+map.on("moveend", () => {
+    if (apiKey) loadStations();
+});
+
+// ========================================
+// STATION INFORMATION
+// ========================================
+
+function showLocation(station) {
+
+    document.getElementById("information").innerHTML = `
+        <h3>${escapeHTML(station.name)}</h3>
+        <p class="small">Railway location / junction</p>
+        <p>This location does not have a public station departure code.</p>
+        <p class="small">TIPLOC: ${escapeHTML(station.tiploc)}</p>
+    `;
+}
+
+// ========================================
+// DEPARTURES
+// ========================================
+
+async function loadDepartures(station) {
+
+    selectedStation = station;
+    selectedTrain = null;
+
+    clearRoute();
+
+    const info = document.getElementById("information");
+
+    info.innerHTML = `
+        <h3>${escapeHTML(station.name)}</h3>
+        <p class="small">Loading live departures...</p>
+    `;
+
+    try {
+
+        const data = await api(
+            "live_board?crs=" +
+            encodeURIComponent(station.crs) +
+            "&hours=4&type=departures"
+        );
+
+        renderDepartures(station, data.services || []);
+
+    } catch (error) {
+
+        info.innerHTML = `
+            <h3>${escapeHTML(station.name)}</h3>
+            <p class="bad">${escapeHTML(error.message)}</p>
+        `;
+    }
+}
+
+function renderDepartures(station, services) {
+
+    const info = document.getElementById("information");
+
+    let html = `
+        <h3>${escapeHTML(station.name)}</h3>
+        <p class="small">
+            ${escapeHTML(station.crs)} · Live departures · Next 4 hours
+        </p>
+        <button onclick="loadDepartures(selectedStation)">
+            ↻ Refresh
+        </button>
+        <hr>
+    `;
+
+    if (!services.length) {
+        html += "<p>No departures found in this time window.</p>";
+    }
+
+    services.forEach((train, index) => {
+
+        const time =
+            train.public_departure ||
+            train.projected_departure ||
+            train.scheduled_departure ||
+            "--:--";
+
+        let status = train.status || "expected";
+        let statusClass = "warning";
+
+        if (status === "active") statusClass = "good";
+        if (status === "cancelled") statusClass = "bad";
+        if (train.delay_mins > 0) statusClass = "bad";
+
+        html += `
+            <div class="card"
+                id="departure-${index}"
+                onclick="trackTrain('${encodeURIComponent(train.uid)}')">
+
+                <strong>${escapeHTML(time)}</strong>
+                <span style="float:right">
+                    ${escapeHTML(train.platform || "?")}
+                </span>
+
+                <div>
+                    ${escapeHTML(train.destination || "Unknown destination")}
+                </div>
+
+                <div class="small">
+                    ${escapeHTML(train.toc_name || "Unknown operator")}
+                    · ${escapeHTML(train.headcode || "")}
+                </div>
+
+                <div class="status ${statusClass}">
+                    ${escapeHTML(status.toUpperCase())}
+                    ${train.delay_mins > 0
+                        ? " · " + train.delay_mins + " min late"
+                        : ""}
+                    ${train.cancelled ? " · CANCELLED" : ""}
+                </div>
+
+                <div class="small">Click to track this train →</div>
+            </div>
+        `;
+    });
+
+    info.innerHTML = html;
+}
+
+// ========================================
+// TRAIN TRACKING
+// ========================================
+
+async function trackTrain(encodedUID) {
+
+    const uid = decodeURIComponent(encodedUID);
+
+    selectedTrain = uid;
+
+    const info = document.getElementById("information");
+
+    info.innerHTML = `
+        <h3>Loading train...</h3>
+        <p class="small">Retrieving its full journey.</p>
+    `;
+
+    try {
+
+        const today = ukDate();
+
+        const data = await api(
+            "service_live?uid=" +
+            encodeURIComponent(uid) +
+            "&date=" + today +
+            "&project=1&junctions=1"
+        );
+
+        renderTrain(data);
+
+    } catch (error) {
+
+        info.innerHTML = `
+            <h3>Train tracking</h3>
+            <p class="bad">${escapeHTML(error.message)}</p>
+        `;
+    }
+}
+
+// ========================================
+// JOURNEY DISPLAY
+// ========================================
+
+function renderTrain(data) {
+
+    clearRoute();
+
+    const info = document.getElementById("information");
+    const schedule = data.schedule || {};
+    const stops = data.stops || [];
+
+    if (!stops.length) {
+        info.innerHTML = "<p>No journey information available.</p>";
+        return;
+    }
+
+    let html = `
+        <button onclick="loadDepartures(selectedStation)">
+            ← Back to departures
+        </button>
+
+        <h3>${escapeHTML(schedule.headcode || "Train")}</h3>
+
+        <p>
+            ${escapeHTML(schedule.origin_name || "Unknown origin")}
+            →
+            ${escapeHTML(schedule.destination_name || "Unknown destination")}
+        </p>
+
+        <p class="small">
+            ${escapeHTML(schedule.toc_name || "")}
+            · ${escapeHTML(data.status || "Unknown status")}
+        </p>
+
+        <hr>
+
+        <h3>Journey progress</h3>
+        <div id="trainProgress" class="small"></div>
+
+        <h3>Calling points</h3>
+    `;
+
+    stops.forEach((stop, index) => {
+
+        const name = stop.location_name || stop.tiploc;
+        const time =
+            stop.actual_departure_uk ||
+            stop.actual_arrival_uk ||
+            stop.projected_departure ||
+            stop.projected_arrival ||
+            stop.projected_pass ||
+            stop.scheduled_departure ||
+            stop.scheduled_arrival ||
+            stop.scheduled_pass ||
+            "--:--";
+
+        const delay = stop.delay_mins;
+
+        html += `
+            <div class="stop" id="stop-${index}"
+                onclick="focusStop(${index})">
+
+                <strong>${escapeHTML(name)}</strong>
+
+                <span style="float:right">
+                    ${escapeHTML(formatTime(time))}
+                </span>
+
+                <div class="small">
+                    ${escapeHTML(stop.call_type || "CALL")}
+                    ${stop.platform
+                        ? " · Platform " + escapeHTML(stop.platform)
+                        : ""}
+                    ${delay > 0
+                        ? " · " + delay + " min late"
+                        : ""}
+                </div>
+            </div>
+        `;
+    });
+
+    info.innerHTML = html;
+
+    drawJourney(stops);
+    updateTrainPosition(stops);
+}
+
+let currentStops = [];
+
+function drawJourney(stops) {
+
+    currentStops = stops;
+
+    const routeCoordinates = [];
+
+    stops.forEach((stop, index) => {
+
+        const previous = stops[index - 1];
+
+        let segment = stop.route_from_prev;
+
+        if (Array.isArray(segment) && segment.length > 0) {
+
+            segment.forEach(point => {
+                routeCoordinates.push([point[0], point[1]]);
+            });
+
+        } else if (previous &&
+            previous.latitude != null &&
+            previous.longitude != null) {
+
+            routeCoordinates.push([
+                previous.latitude,
+                previous.longitude
+            ]);
+
+            routeCoordinates.push([
+                stop.latitude,
+                stop.longitude
+            ]);
+        }
+
+        if (stop.latitude != null && stop.longitude != null) {
+            routeCoordinates.push([
+                stop.latitude,
+                stop.longitude
+            ]);
+        }
+    });
+
+    if (routeCoordinates.length > 1) {
+
+        const route = L.polyline(routeCoordinates, {
+            color: "#258cff",
+            weight: 5,
+            opacity: 0.85
+        }).addTo(map);
+
+        routeLayers.push(route);
+
+        const bounds = L.latLngBounds(routeCoordinates);
+        map.fitBounds(bounds, { padding: [50, 50] });
+    }
+
+    stops.forEach((stop, index) => {
+
+        if (stop.latitude == null || stop.longitude == null) return;
+
+        const marker = L.circleMarker(
+            [stop.latitude, stop.longitude],
+            {
+                radius: 5,
+                color: "#ffffff",
+                fillColor: "#258cff",
+                fillOpacity: 1,
+                weight: 2
+            }
+        ).addTo(map);
+
+        marker.bindTooltip(
+            (index + 1) + ". " + (stop.location_name || stop.tiploc)
+        );
+
+        marker.on("click", () => focusStop(index));
+
+        routeLayers.push(marker);
+    });
+}
+
+// ========================================
+// ESTIMATED TRAIN POSITION
+// ========================================
+
+// Uses the latest reported/projected times and
+// interpolates between two journey locations.
+// This is an estimate, NOT GPS.
+
+function timeMinutes(value) {
+
+    if (!value) return null;
+
+    // HH:MM or HH:MM:SS
+    const match = String(value).match(/(\d{2}):(\d{2})(?::(\d{2}))?/);
+
+    if (!match) return null;
+
+    return Number(match[1]) * 60 +
+        Number(match[2]) +
+        Number(match[3] || 0) / 60;
+}
+
+function currentUKMinutes() {
+
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/London",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23"
+    }).formatToParts(new Date());
+
+    const get = type => Number(
+        parts.find(p => p.type === type).value
+    );
+
+    return get("hour") * 60 + get("minute") + get("second") / 60;
+}
+
+function stopTime(stop, type) {
+
+    const actual = type === "arrival"
+        ? stop.actual_arrival_uk
+        : type === "departure"
+        ? stop.actual_departure_uk
+        : stop.actual_pass_uk;
+
+    const projected = type === "arrival"
+        ? stop.projected_arrival
+        : type === "departure"
+        ? stop.projected_departure
+        : stop.projected_pass;
+
+    const scheduled = type === "arrival"
+        ? stop.scheduled_arrival
+        : type === "departure"
+        ? stop.scheduled_departure
+        : stop.scheduled_pass;
+
+    return timeMinutes(actual || projected || scheduled);
+}
+
+function unwrapTimes(stops) {
+
+    let previous = null;
+
+    return stops.map(stop => {
+
+        let arrival = stopTime(stop, "arrival");
+        let departure = stopTime(stop, "departure");
+        let pass = stopTime(stop, "pass");
+
+        let value = arrival ?? pass ?? departure;
+
+        if (value === null) return null;
+
+        if (previous !== null) {
+            while (value < previous - 720) {
+                value += 1440;
+            }
+        }
+
+        previous = value;
+
+        return value;
+    });
+}
+
+function updateTrainPosition(stops) {
+
+    if (!stops || !stops.length) return;
+
+    const now = currentUKMinutes();
+
+    const times = unwrapTimes(stops);
+
+    let before = -1;
+    let after = -1;
+
+    for (let i = 0; i < stops.length; i++) {
+
+        if (times[i] === null) continue;
+
+        if (times[i] <= now) before = i;
+
+        if (times[i] > now) {
+            after = i;
+            break;
+        }
+    }
+
+    const progress = document.getElementById("trainProgress");
+
+    if (before === -1 && after !== -1) {
+
+        progress.innerHTML =
+            "Train has not yet reached its first reported journey point.";
+
+        return;
+    }
+
+    if (after === -1) {
+
+        progress.innerHTML =
+            "Train has reached the end of its available journey.";
+
+        return;
+    }
+
+    if (before === -1) return;
+
+    const a = stops[before];
+    const b = stops[after];
+
+    if (a.latitude == null || b.latitude == null ||
+        a.longitude == null || b.longitude == null) {
+
+        progress.innerHTML =
+            "Journey known, but coordinates are unavailable.";
+
+        return;
+    }
+
+    let ratio = 0;
+
+    const start = times[before];
+    const end = times[after];
+
+    if (end > start) {
+        ratio = Math.max(0, Math.min(1,
+            (now - start) / (end - start)
+        ));
+    }
+
+    // Interpolate between the two known railway points.
+    const lat = a.latitude + (b.latitude - a.latitude) * ratio;
+    const lon = a.longitude + (b.longitude - a.longitude) * ratio;
+
+    if (trainMarker) map.removeLayer(trainMarker);
+
+    trainMarker = L.circleMarker([lat, lon], {
+        radius: 10,
+        color: "#ffffff",
+        weight: 3,
+        fillColor: "#ffb52e",
+        fillOpacity: 1
+    }).addTo(map);
+
+    trainMarker.bindTooltip(
+        "Estimated train position",
+        { permanent: false }
+    );
+
+    progress.innerHTML = `
+        <span class="good">● Estimated position</span><br>
+        Between ${escapeHTML(a.location_name || a.tiploc)}
+        and ${escapeHTML(b.location_name || b.tiploc)}.<br>
+        <span class="small">
+            Based on journey timings, not GPS.
+        </span>
+    `;
+
+    // Highlight the two surrounding stations.
+    stops.forEach((stop, index) => {
+        const element = document.getElementById("stop-" + index);
+        if (element) {
+            element.classList.toggle(
+                "active",
+                index === before || index === after
+            );
+        }
+    });
+}
+
+// ========================================
+// MAP INTERACTION
+// ========================================
+
+function focusStop(index) {
+
+    const stop = currentStops[index];
+
+    if (!stop || stop.latitude == null || stop.longitude == null) return;
+
+    map.setView([stop.latitude, stop.longitude], 13);
+
+    const element = document.getElementById("stop-" + index);
+
+    if (element) {
+        document.querySelectorAll(".stop").forEach(
+            el => el.classList.remove("active")
+        );
+
+        element.classList.add("active");
+    }
+}
+
+function clearRoute() {
+
+    routeLayers.forEach(layer => map.removeLayer(layer));
+    routeLayers = [];
+
+    if (trainMarker) {
+        map.removeLayer(trainMarker);
+        trainMarker = null;
+    }
+
+    currentStops = [];
+}
+
+// ========================================
+// SEARCH
+// ========================================
+
+function searchStations() {
+
+    clearTimeout(searchTimer);
+
+    const query = document.getElementById("search").value.trim();
+
+    if (query.length < 2 || !apiKey) {
+        document.getElementById("searchResults").innerHTML = "";
+        return;
+    }
+
+    searchTimer = setTimeout(async () => {
+
+        try {
+
+            const data = await api(
+                "tiploc?q=" + encodeURIComponent(query)
+            );
+
+            const results = data.results || [];
+
+            const container = document.getElementById("searchResults");
+
+            container.innerHTML = results.map((station, index) => `
+                <div class="card" onclick="selectSearchResult(${index})">
+                    <strong>${escapeHTML(station.name)}</strong>
+                    <div class="small">
+                        ${escapeHTML(station.crs || station.tiploc)}
+                    </div>
+                </div>
+            `).join("");
+
+            window.searchResultStations = results;
+
+        } catch (error) {
+            console.error(error);
+        }
+
+    }, 350);
+}
+
+function selectSearchResult(index) {
+
+    const station = window.searchResultStations[index];
+
+    if (!station) return;
+
+    if (station.latitude != null && station.longitude != null) {
+        map.setView(
+            [station.latitude, station.longitude],
+            13
+        );
+    }
+
+    if (station.crs) {
+        loadDepartures(station);
+    } else {
+        showLocation(station);
+    }
+}
+
+// ========================================
+// UTILITIES
+// ========================================
+
+function ukDate() {
+
+    const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Europe/London",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+    }).format(new Date());
+
+    return parts;
+}
+
+function formatTime(value) {
+
+    if (!value) return "--:--";
+
+    const match = String(value).match(/(\d{2}:\d{2})/);
+
+    return match ? match[1] : value;
+}
+
+function escapeHTML(value) {
+
+    return String(value ?? "").replace(/[&<>"']/g, char => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+    })[char]);
+}
+
+</script>
+
+</body>
+</html>
