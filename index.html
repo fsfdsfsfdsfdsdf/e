@@ -76,13 +76,9 @@ input {
     margin-bottom: 9px;
 }
 
-button {
-    cursor: pointer;
-}
+button { cursor: pointer; }
 
-button:hover {
-    background: #40536b;
-}
+button:hover { background: #40536b; }
 
 .primary {
     background: #2877c7;
@@ -98,13 +94,9 @@ button:hover {
     cursor: pointer;
 }
 
-.card:hover {
-    background: #31465e;
-}
+.card:hover { background: #31465e; }
 
-.card.selected {
-    border-color: #53aaff;
-}
+.card.selected { border-color: #53aaff; }
 
 .small {
     font-size: 12px;
@@ -149,12 +141,20 @@ button:hover {
     color: white;
 }
 
-.leaflet-popup-tip {
-    background: #192331;
-}
+.leaflet-popup-tip { background: #192331; }
 
-.leaflet-popup-content {
-    margin: 12px;
+.leaflet-popup-content { margin: 12px; }
+
+@media (max-width: 700px) {
+    #layout { flex-direction: column; }
+    #map { min-height: 45%; }
+    #panel {
+        width: 100%;
+        max-width: none;
+        flex: 1;
+        border-left: none;
+        border-top: 1px solid #354252;
+    }
 }
 </style>
 </head>
@@ -186,7 +186,8 @@ button:hover {
 
         <h3>Find a station</h3>
 
-        <input id="search" placeholder="Search station name or CRS..."
+        <input id="search"
+            placeholder="Search station name or CRS..."
             oninput="searchStations()">
 
         <div id="searchResults"></div>
@@ -224,6 +225,9 @@ let routeLayers = [];
 let trainMarker = null;
 let refreshTimer = null;
 let searchTimer = null;
+let positionTimer = null;
+let currentStops = [];
+let currentTrainRequest = 0;
 
 const map = L.map("map").setView([50.726, -3.53], 10);
 
@@ -284,22 +288,23 @@ async function connect() {
     apiKey = key;
 
     try {
+
         await api("health");
 
         setConnection("Connected", true);
 
-        // Load stations within the current map area.
         await loadStations();
 
         if (refreshTimer) clearInterval(refreshTimer);
 
         refreshTimer = setInterval(() => {
-            if (selectedStation) {
+            if (selectedStation && !selectedTrain) {
                 loadDepartures(selectedStation);
             }
         }, 30000);
 
     } catch (error) {
+
         setConnection("Connection failed");
         alert("RailFeed error: " + error.message);
     }
@@ -381,6 +386,9 @@ map.on("moveend", () => {
 
 function showLocation(station) {
 
+    selectedTrain = null;
+    clearRoute();
+
     document.getElementById("information").innerHTML = `
         <h3>${escapeHTML(station.name)}</h3>
         <p class="small">Railway location / junction</p>
@@ -397,6 +405,7 @@ async function loadDepartures(station) {
 
     selectedStation = station;
     selectedTrain = null;
+    currentTrainRequest++;
 
     clearRoute();
 
@@ -414,6 +423,8 @@ async function loadDepartures(station) {
             encodeURIComponent(station.crs) +
             "&hours=4&type=departures"
         );
+
+        if (selectedStation !== station || selectedTrain) return;
 
         renderDepartures(station, data.services || []);
 
@@ -462,10 +473,10 @@ function renderDepartures(station, services) {
 
         html += `
             <div class="card"
-                id="departure-${index}"
                 onclick="trackTrain('${encodeURIComponent(train.uid)}')">
 
                 <strong>${escapeHTML(time)}</strong>
+
                 <span style="float:right">
                     ${escapeHTML(train.platform || "?")}
                 </span>
@@ -504,6 +515,9 @@ async function trackTrain(encodedUID) {
     const uid = decodeURIComponent(encodedUID);
 
     selectedTrain = uid;
+    clearRoute();
+
+    const requestNumber = ++currentTrainRequest;
 
     const info = document.getElementById("information");
 
@@ -523,9 +537,13 @@ async function trackTrain(encodedUID) {
             "&project=1&junctions=1"
         );
 
+        if (requestNumber !== currentTrainRequest) return;
+
         renderTrain(data);
 
     } catch (error) {
+
+        if (requestNumber !== currentTrainRequest) return;
 
         info.innerHTML = `
             <h3>Train tracking</h3>
@@ -580,6 +598,7 @@ function renderTrain(data) {
     stops.forEach((stop, index) => {
 
         const name = stop.location_name || stop.tiploc;
+
         const time =
             stop.actual_departure_uk ||
             stop.actual_arrival_uk ||
@@ -619,10 +638,21 @@ function renderTrain(data) {
     info.innerHTML = html;
 
     drawJourney(stops);
-    updateTrainPosition(stops);
-}
 
-let currentStops = [];
+    // First position calculation.
+    updateTrainPosition(stops);
+
+    // Update the estimated position every second.
+    if (positionTimer) clearInterval(positionTimer);
+
+    positionTimer = setInterval(() => {
+
+        if (selectedTrain && currentStops.length) {
+            updateTrainPosition(currentStops);
+        }
+
+    }, 1000);
+}
 
 function drawJourney(stops) {
 
@@ -633,8 +663,7 @@ function drawJourney(stops) {
     stops.forEach((stop, index) => {
 
         const previous = stops[index - 1];
-
-        let segment = stop.route_from_prev;
+        const segment = stop.route_from_prev;
 
         if (Array.isArray(segment) && segment.length > 0) {
 
@@ -708,16 +737,13 @@ function drawJourney(stops) {
 // ESTIMATED TRAIN POSITION
 // ========================================
 
-// Uses the latest reported/projected times and
-// interpolates between two journey locations.
-// This is an estimate, NOT GPS.
-
 function timeMinutes(value) {
 
     if (!value) return null;
 
-    // HH:MM or HH:MM:SS
-    const match = String(value).match(/(\d{2}):(\d{2})(?::(\d{2}))?/);
+    const match = String(value).match(
+        /(\d{2}):(\d{2})(?::(\d{2}))?/
+    );
 
     if (!match) return null;
 
@@ -740,7 +766,9 @@ function currentUKMinutes() {
         parts.find(p => p.type === type).value
     );
 
-    return get("hour") * 60 + get("minute") + get("second") / 60;
+    return get("hour") * 60 +
+        get("minute") +
+        get("second") / 60;
 }
 
 function stopTime(stop, type) {
@@ -772,9 +800,9 @@ function unwrapTimes(stops) {
 
     return stops.map(stop => {
 
-        let arrival = stopTime(stop, "arrival");
-        let departure = stopTime(stop, "departure");
-        let pass = stopTime(stop, "pass");
+        const arrival = stopTime(stop, "arrival");
+        const departure = stopTime(stop, "departure");
+        const pass = stopTime(stop, "pass");
 
         let value = arrival ?? pass ?? departure;
 
@@ -797,8 +825,32 @@ function updateTrainPosition(stops) {
     if (!stops || !stops.length) return;
 
     const now = currentUKMinutes();
-
     const times = unwrapTimes(stops);
+
+    // Adjust current time for journeys crossing midnight.
+    let adjustedNow = now;
+
+    const validTimes = times.filter(t => t !== null);
+
+    if (validTimes.length) {
+
+        const first = validTimes[0];
+
+        while (adjustedNow < first - 720) {
+            adjustedNow += 1440;
+        }
+
+        while (adjustedNow > first + 720) {
+            adjustedNow -= 1440;
+        }
+
+        // If the journey itself crosses midnight, align
+        // current time with its timetable day.
+        if (validTimes[validTimes.length - 1] > 1440 &&
+            adjustedNow < 720) {
+            adjustedNow += 1440;
+        }
+    }
 
     let before = -1;
     let after = -1;
@@ -807,9 +859,11 @@ function updateTrainPosition(stops) {
 
         if (times[i] === null) continue;
 
-        if (times[i] <= now) before = i;
+        if (times[i] <= adjustedNow) {
+            before = i;
+        }
 
-        if (times[i] > now) {
+        if (times[i] > adjustedNow) {
             after = i;
             break;
         }
@@ -817,10 +871,17 @@ function updateTrainPosition(stops) {
 
     const progress = document.getElementById("trainProgress");
 
+    if (!progress) return;
+
     if (before === -1 && after !== -1) {
 
         progress.innerHTML =
             "Train has not yet reached its first reported journey point.";
+
+        if (trainMarker) {
+            map.removeLayer(trainMarker);
+            trainMarker = null;
+        }
 
         return;
     }
@@ -829,6 +890,11 @@ function updateTrainPosition(stops) {
 
         progress.innerHTML =
             "Train has reached the end of its available journey.";
+
+        if (trainMarker) {
+            map.removeLayer(trainMarker);
+            trainMarker = null;
+        }
 
         return;
     }
@@ -847,48 +913,57 @@ function updateTrainPosition(stops) {
         return;
     }
 
-    let ratio = 0;
-
     const start = times[before];
     const end = times[after];
 
+    let ratio = 0;
+
     if (end > start) {
         ratio = Math.max(0, Math.min(1,
-            (now - start) / (end - start)
+            (adjustedNow - start) / (end - start)
         ));
     }
 
-    // Interpolate between the two known railway points.
     const lat = a.latitude + (b.latitude - a.latitude) * ratio;
     const lon = a.longitude + (b.longitude - a.longitude) * ratio;
 
-    if (trainMarker) map.removeLayer(trainMarker);
+    // Move the existing marker instead of recreating it.
+    if (trainMarker) {
 
-    trainMarker = L.circleMarker([lat, lon], {
-        radius: 10,
-        color: "#ffffff",
-        weight: 3,
-        fillColor: "#ffb52e",
-        fillOpacity: 1
-    }).addTo(map);
+        trainMarker.setLatLng([lat, lon]);
 
-    trainMarker.bindTooltip(
-        "Estimated train position",
-        { permanent: false }
-    );
+    } else {
+
+        trainMarker = L.circleMarker([lat, lon], {
+            radius: 10,
+            color: "#ffffff",
+            weight: 3,
+            fillColor: "#ffb52e",
+            fillOpacity: 1
+        }).addTo(map);
+
+        trainMarker.bindTooltip(
+            "Estimated train position",
+            { permanent: false }
+        );
+    }
+
+    const percentage = Math.round(ratio * 100);
 
     progress.innerHTML = `
         <span class="good">● Estimated position</span><br>
         Between ${escapeHTML(a.location_name || a.tiploc)}
         and ${escapeHTML(b.location_name || b.tiploc)}.<br>
+        Estimated segment progress: ${percentage}%<br>
         <span class="small">
-            Based on journey timings, not GPS.
+            Updated every second · Based on journey timings, not GPS.
         </span>
     `;
 
-    // Highlight the two surrounding stations.
     stops.forEach((stop, index) => {
+
         const element = document.getElementById("stop-" + index);
+
         if (element) {
             element.classList.toggle(
                 "active",
@@ -922,6 +997,11 @@ function focusStop(index) {
 }
 
 function clearRoute() {
+
+    if (positionTimer) {
+        clearInterval(positionTimer);
+        positionTimer = null;
+    }
 
     routeLayers.forEach(layer => map.removeLayer(layer));
     routeLayers = [];
@@ -958,7 +1038,6 @@ function searchStations() {
             );
 
             const results = data.results || [];
-
             const container = document.getElementById("searchResults");
 
             container.innerHTML = results.map((station, index) => `
@@ -1005,14 +1084,12 @@ function selectSearchResult(index) {
 
 function ukDate() {
 
-    const parts = new Intl.DateTimeFormat("en-CA", {
+    return new Intl.DateTimeFormat("en-CA", {
         timeZone: "Europe/London",
         year: "numeric",
         month: "2-digit",
         day: "2-digit"
     }).format(new Date());
-
-    return parts;
 }
 
 function formatTime(value) {
